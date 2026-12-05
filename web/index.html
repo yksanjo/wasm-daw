@@ -22,12 +22,14 @@
       </div>
       <div class="time"><span id="time">0:00.000</span><span class="dur"> / <span id="duration">0:00.000</span></span></div>
       <div class="meter" title="output level"><div id="meter-fill"></div></div>
+      <button id="export" disabled title="Render the whole mix (volume, EQ, compressor, pitch correction) to a 24-bit WAV file">⤓ Export WAV</button>
       <div class="rec-settings">
         <span>🎧 Use headphones when recording, so the mic doesn't pick up the backing track.</span>
         <span class="latency">Latency compensation: <span id="latency-auto">0 ms</span> auto +
           <input id="latency-offset" type="number" step="1" value="0" title="Extra offset in ms. Increase it if takes sound late." /> ms</span>
       </div>
       <p id="rec-message" class="rec-message" hidden></p>
+      <p id="export-message" class="export-message" hidden></p>
     </section>
 
     <section class="panel arrange-panel">

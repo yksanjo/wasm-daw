@@ -133,6 +133,13 @@ impl Mixer {
         }
     }
 
+    /// Finish all parameter ramps instantly (offline rendering).
+    pub fn settle(&mut self) {
+        for t in &mut self.tracks {
+            t.settle();
+        }
+    }
+
     /// Advance parameter ramps without rendering (used while stopped).
     pub fn skip(&mut self, frames: u32) {
         for t in &mut self.tracks {

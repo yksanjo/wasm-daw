@@ -13,7 +13,10 @@ export type PitchRequest = {
   /** 0 = chromatic, 1 = major, 2 = minor */
   scale: number;
   amount: number;
+  /** 0 = instant snap (hard, robotic auto-tune). */
   retuneMs: number;
+  /** Hysteresis in semitones before switching notes. */
+  noteHold: number;
 };
 
 export type PitchReply =
@@ -30,7 +33,7 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
   }
   try {
     const t0 = performance.now();
-    const out = pitch_correct(m.left, m.right ?? null, m.sampleRate, m.root, m.scale, m.amount, m.retuneMs);
+    const out = pitch_correct(m.left, m.right ?? null, m.sampleRate, m.root, m.scale, m.amount, m.retuneMs, m.noteHold);
     const n = m.left.length;
     const left = out.slice(0, n) as Float32Array<ArrayBuffer>;
     const right = m.right ? (out.slice(n) as Float32Array<ArrayBuffer>) : undefined;

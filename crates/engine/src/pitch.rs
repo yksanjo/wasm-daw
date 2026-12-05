@@ -61,15 +61,26 @@ pub struct PitchSettings {
     pub scale_mask: u16,
     /// 0 = no correction, 1 = all the way to the note.
     pub amount: f32,
-    /// Time to glide to a new note; 0 = instant (hard tune).
+    /// Time to glide to a new note; 0 = instant (hard tune: stair-step
+    /// jumps, vibrato flattened).
     pub retune_ms: f32,
+    /// Hysteresis in semitones: a held note only changes once the voice is
+    /// this much closer to another note. Stops flicker between two notes.
+    pub note_hold: f32,
     pub min_hz: f32,
     pub max_hz: f32,
 }
 
 impl Default for PitchSettings {
     fn default() -> Self {
-        Self { scale_mask: 0xFFF, amount: 1.0, retune_ms: 20.0, min_hz: 60.0, max_hz: 1000.0 }
+        Self {
+            scale_mask: 0xFFF,
+            amount: 1.0,
+            retune_ms: 20.0,
+            note_hold: 0.1,
+            min_hz: 60.0,
+            max_hz: 1000.0,
+        }
     }
 }
 
@@ -180,7 +191,65 @@ pub fn detect_pitch(x: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32) -> Pi
             f0[start..k].fill(0.0);
         }
     }
+    refine(x, sample_rate, &mut f0);
+    bridge_gaps(&mut f0);
     PitchTrack { hop: HOP, f0 }
+}
+
+/// Unvoiced gaps up to this many hops (~21 ms) inside a sung phrase are
+/// detection dropouts: bridge them so hard tune doesn't blip.
+const BRIDGE_HOPS: usize = 4;
+
+/// Re-measure each coarse estimate at the full sample rate with a short
+/// (two-period) window searched ±6% around it. The coarse pass uses a long
+/// window that averages fast movement like vibrato; this one is local, so
+/// corrections follow the voice closely.
+fn refine(x: &[f32], sample_rate: f32, f0: &mut [f32]) {
+    for (k, f) in f0.iter_mut().enumerate() {
+        if *f <= 0.0 {
+            continue;
+        }
+        let p = sample_rate / *f;
+        let lo = (p * 0.94).floor() as usize;
+        let hi = (p * 1.06).ceil() as usize + 1;
+        let w = (2.0 * p).ceil() as usize;
+        let Some(start) = (k * HOP).checked_sub((w + hi) / 2) else { continue };
+        let Some(frame) = x.get(start..start + w + hi + 1) else { continue };
+        let a = &frame[..w];
+        let d: Vec<f32> = (lo..=hi).map(|t| sum_sq_diff(a, &frame[t..t + w])).collect();
+        let i = (1..d.len() - 1).min_by(|&i, &j| d[i].total_cmp(&d[j])).unwrap_or(1);
+        let (p0, q, r) = (d[i - 1], d[i], d[i + 1]);
+        let den = p0 - 2.0 * q + r;
+        let off = if den.abs() > 1e-12 { (0.5 * (p0 - r) / den).clamp(-1.0, 1.0) } else { 0.0 };
+        let period = (lo + i) as f32 + off;
+        // Keep the refinement only if it agrees with the coarse estimate.
+        if (period / p - 1.0).abs() < 0.06 {
+            *f = sample_rate / period;
+        }
+    }
+}
+
+/// Fill short unvoiced gaps between voiced hops (log-linear interpolation).
+fn bridge_gaps(f0: &mut [f32]) {
+    let mut k = 0;
+    while k < f0.len() {
+        if f0[k] > 0.0 {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k < f0.len() && f0[k] == 0.0 {
+            k += 1;
+        }
+        if start == 0 || k == f0.len() || k - start > BRIDGE_HOPS {
+            continue;
+        }
+        let (a, b) = (f0[start - 1].log2(), f0[k].log2());
+        let span = (k - start + 1) as f32;
+        for (i, f) in f0[start..k].iter_mut().enumerate() {
+            *f = (a + (b - a) * (i + 1) as f32 / span).exp2();
+        }
+    }
 }
 
 /// Σ (a−b)². Eight independent accumulators let the compiler vectorise it
@@ -217,29 +286,74 @@ fn snap(midi: f32, mask: u16) -> f32 {
     best
 }
 
-/// Correction in semitones per hop.
-fn correction_curve(track: &PitchTrack, sample_rate: f32, s: &PitchSettings) -> Vec<f32> {
-    let amount = s.amount.clamp(0.0, 1.0);
-    let alpha = if s.retune_ms <= 0.0 {
-        1.0
-    } else {
-        1.0 - (-(track.hop as f32) / (s.retune_ms * 0.001 * sample_rate)).exp()
-    };
-    let mut smoothed = 0.0f32;
-    track
-        .f0
-        .iter()
-        .map(|&f| {
-            let target = if f > 0.0 {
-                let midi = 69.0 + 12.0 * (f / 440.0).log2();
-                amount * (snap(midi, s.scale_mask) - midi)
-            } else {
+/// Pitch (fractional MIDI note) at any frame: interpolated between hops so
+/// corrections can change per grain rather than per hop. None if unvoiced.
+fn midi_at(track: &PitchTrack, frame: usize) -> Option<f32> {
+    let pos = frame as f32 / track.hop as f32;
+    let k = pos as usize;
+    let midi = |f: f32| 69.0 + 12.0 * (f / 440.0).log2();
+    let a = track.f0.get(k).copied().unwrap_or(0.0);
+    let b = track.f0.get(k + 1).copied().unwrap_or(0.0);
+    match (a > 0.0, b > 0.0) {
+        (true, true) => Some(midi(a) + (midi(b) - midi(a)) * (pos - k as f32)),
+        (true, false) => Some(midi(a)),
+        (false, true) if pos - k as f32 > 0.5 => Some(midi(b)),
+        _ => None,
+    }
+}
+
+/// Computes the correction (in semitones) at increasing frame positions:
+/// note choice with hysteresis, then retune smoothing.
+struct Corrector<'a> {
+    track: &'a PitchTrack,
+    settings: PitchSettings,
+    /// Smoothing time constant in frames (0 = instant).
+    tau: f32,
+    note: Option<f32>,
+    smoothed: f32,
+    last_frame: usize,
+}
+
+impl<'a> Corrector<'a> {
+    fn new(track: &'a PitchTrack, sample_rate: f32, s: &PitchSettings) -> Self {
+        let mut settings = *s;
+        settings.amount = s.amount.clamp(0.0, 1.0);
+        settings.note_hold = s.note_hold.clamp(0.0, 0.5);
+        Self {
+            track,
+            settings,
+            tau: s.retune_ms.max(0.0) * 0.001 * sample_rate,
+            note: None,
+            smoothed: 0.0,
+            last_frame: 0,
+        }
+    }
+
+    fn semitones_at(&mut self, frame: usize) -> f32 {
+        let s = &self.settings;
+        let target = match midi_at(self.track, frame) {
+            Some(m) => {
+                let nearest = snap(m, s.scale_mask);
+                let note = match self.note {
+                    // Keep the held note unless the nearest one is clearly closer.
+                    Some(held) if (m - held).abs() <= (m - nearest).abs() + s.note_hold
+                        && snap(held, s.scale_mask) == held => held,
+                    _ => nearest,
+                };
+                self.note = Some(note);
+                s.amount * (note - m)
+            }
+            None => {
+                self.note = None;
                 0.0
-            };
-            smoothed += alpha * (target - smoothed);
-            smoothed
-        })
-        .collect()
+            }
+        };
+        let dt = frame.saturating_sub(self.last_frame) as f32;
+        self.last_frame = frame;
+        let alpha = if self.tau <= 0.0 { 1.0 } else { 1.0 - (-dt / self.tau).exp() };
+        self.smoothed += alpha * (target - self.smoothed);
+        self.smoothed
+    }
 }
 
 /// Pitch-correct one or more equal-length channels (pitch is detected on
@@ -257,11 +371,7 @@ pub fn correct_pitch(channels: &[&[f32]], sample_rate: f32, s: &PitchSettings) -
     };
 
     let track = detect_pitch(&mono, sample_rate, s.min_hz, s.max_hz);
-    let semis = correction_curve(&track, sample_rate, s);
-    let ratio_at = |frame: usize| {
-        let k = ((frame + HOP / 2) / HOP).min(semis.len() - 1);
-        (semis[k] / 12.0).exp2()
-    };
+    let mut corrector = Corrector::new(&track, sample_rate, s);
 
     // Analysis marks: one per period where voiced (aligned to waveform
     // peaks so grains line up), every 5 ms where unvoiced.
@@ -312,7 +422,8 @@ pub fn correct_pitch(channels: &[&[f32]], sample_rate: f32, s: &PitchSettings) -
         // Step by the actual analysis spacing (not the rounded period), so
         // with ratio 1 synthesis marks stay on the analysis marks.
         let spacing = marks.get(j + 1).map_or(p, |&(next, _)| next - a);
-        ts += spacing.max(1) as f64 / ratio_at(t) as f64;
+        let ratio = (corrector.semitones_at(t) / 12.0).exp2();
+        ts += spacing.max(1) as f64 / ratio as f64;
     }
 
     for (o, c) in out.iter_mut().zip(channels) {
@@ -441,3 +552,90 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod hard_tune_tests {
+    //! The auto-tune effect: with retune 0 the output must sit on the note
+    //! grid, flatten vibrato, and move between notes in clean stair steps.
+    use super::*;
+    use core::f32::consts::TAU;
+    const SR: f32 = 48_000.0;
+
+    fn hard() -> PitchSettings {
+        PitchSettings { retune_ms: 0.0, ..Default::default() }
+    }
+
+    /// Voice-like tone following a frequency curve (phase-continuous).
+    fn sing(seconds: f32, f: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut phase = 0.0f32;
+        (0..(SR * seconds) as usize)
+            .map(|i| {
+                phase = (phase + TAU * f(i as f32 / SR) / SR) % (TAU * 1000.0);
+                (1..=5).map(|h| (phase * h as f32).sin() * 0.3 / h as f32).sum()
+            })
+            .collect()
+    }
+
+    /// Fractional MIDI note per voiced hop (middle 80%).
+    fn notes(y: &[f32]) -> Vec<f32> {
+        let t = detect_pitch(y, SR, 60.0, 1000.0);
+        let n = t.f0.len();
+        t.f0[n / 10..n * 9 / 10]
+            .iter()
+            .filter(|&&f| f > 0.0)
+            .map(|&f| 69.0 + 12.0 * (f / 440.0).log2())
+            .collect()
+    }
+
+    /// (median cents off-grid, fraction within 10 cents)
+    fn grid_stats(y: &[f32]) -> (f32, f32) {
+        let mut c: Vec<f32> = notes(y).iter().map(|m| ((m - m.round()) * 100.0).abs()).collect();
+        c.sort_by(f32::total_cmp);
+        let within = c.iter().filter(|&&x| x < 10.0).count() as f32 / c.len() as f32;
+        (c[c.len() / 2], within)
+    }
+
+    #[test]
+    fn flattens_vibrato_onto_the_note() {
+        let vib = sing(2.0, |t| 440.0 * (0.5 / 12.0 * (TAU * 5.5 * t).sin()).exp2());
+        let (before, _) = grid_stats(&vib);
+        let (median, within) = grid_stats(&correct_pitch(&[&vib], SR, &hard())[0]);
+        assert!(before > 25.0, "input really wobbles ({before}¢)");
+        assert!(median < 5.0 && within > 0.95, "median {median}¢, {within} within 10¢");
+    }
+
+    #[test]
+    fn glide_becomes_stair_steps() {
+        // A 7-semitone slide up: output must sit on semitones and step up
+        // one note at a time, never flicking back down.
+        let glide = sing(3.0, |t| 300.0 * (t / 3.0 * 7.0 / 12.0).exp2());
+        let y = &correct_pitch(&[&glide], SR, &hard())[0];
+        let (median, within) = grid_stats(y);
+        assert!(median < 5.0 && within > 0.95, "median {median}¢, {within} within 10¢");
+        let steps: Vec<i32> = notes(y).iter().map(|m| m.round() as i32).collect();
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]), "pitch went back down: {steps:?}");
+        let distinct = steps.windows(2).filter(|w| w[1] != w[0]).count() + 1;
+        assert!((6..=8).contains(&distinct), "{distinct} steps");
+    }
+
+    #[test]
+    fn hysteresis_stops_flicker_at_a_note_boundary() {
+        // Hovering on the A/B♭ boundary (±8 cents): without hysteresis the
+        // output flips between notes; with it, it holds one.
+        let hover = sing(2.0, |t| 440.0 * ((0.5 + 0.08 * (TAU * 3.0 * t).sin()) / 12.0).exp2());
+        let flips = |hold: f32| {
+            let y = &correct_pitch(&[&hover], SR, &PitchSettings { note_hold: hold, ..hard() })[0];
+            notes(y).windows(2).filter(|w| w[0].round() != w[1].round()).count()
+        };
+        assert!(flips(0.0) >= 4, "boundary should flicker without hold");
+        assert_eq!(flips(0.2), 0, "hold > 2 × 8 cents covers the hover");
+    }
+
+    #[test]
+    fn short_detection_gaps_are_bridged() {
+        let mut f0 = vec![440.0, 440.0, 0.0, 0.0, 466.0, 0.0, 0.0, 0.0, 0.0, 0.0, 440.0];
+        bridge_gaps(&mut f0);
+        assert!(f0[2] > 440.0 && f0[3] < 466.0, "2-hop gap filled: {f0:?}");
+        assert!(f0[5..10].iter().all(|&f| f == 0.0), "5-hop gap is a real pause");
+    }
+}

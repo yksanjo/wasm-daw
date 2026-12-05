@@ -154,6 +154,17 @@ impl Eq {
         self.bands.iter().any(Band::is_active)
     }
 
+    /// Jump every band straight to its target (no glide). For offline
+    /// rendering, so a bounce starts with the EQ already in place.
+    pub fn settle(&mut self) {
+        for b in &mut self.bands {
+            b.gain_db = b.target.gain_db;
+            b.log2_freq = b.target.freq.log2();
+            b.q = b.target.q;
+            b.design(self.sample_rate);
+        }
+    }
+
     /// Filter one block in place.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         for b in &mut self.bands {

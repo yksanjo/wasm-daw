@@ -191,6 +191,17 @@ impl WasmEngine {
         }
     }
 
+    /// Render the whole mix offline (see `Engine::bounce`). Returns the
+    /// left channel followed by the right. Allocates and takes about as long
+    /// as rendering the song: use a separate engine in a worker, never the
+    /// one in the AudioWorklet.
+    pub fn bounce(&mut self) -> Vec<f32> {
+        let (left, right) = self.engine.bounce();
+        let mut out = left;
+        out.extend_from_slice(&right);
+        out
+    }
+
     /// Add a mono sine track: `seconds` long at `freq` Hz, amplitude 0.25.
     /// Returns the track index, or -1 if the track limit is reached.
     pub fn add_test_tone(&mut self, freq: f32, seconds: f32) -> i32 {
@@ -229,7 +240,8 @@ pub fn peaks(left: &[f32], right: Option<Vec<f32>>, bucket_frames: usize) -> Vec
 
 /// Offline pitch correction (YIN + PSOLA). Heavy: run it in a worker, never
 /// on the audio thread. `root` 0 = C … 11 = B; `scale` 0 = chromatic,
-/// 1 = major, 2 = minor; `amount` 0..1; `retune_ms` 0 = hard snap.
+/// 1 = major, 2 = minor; `amount` 0..1; `retune_ms` 0 = hard snap (robotic
+/// auto-tune); `note_hold` hysteresis in semitones (0..0.5).
 /// Returns the corrected left channel followed by the right (if given).
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
@@ -241,11 +253,13 @@ pub fn pitch_correct(
     scale: u8,
     amount: f32,
     retune_ms: f32,
+    note_hold: f32,
 ) -> Vec<f32> {
     let settings = PitchSettings {
         scale_mask: daw_engine::scale_mask(root, Scale::from_index(scale)),
         amount,
         retune_ms,
+        note_hold,
         ..Default::default()
     };
     let mut channels: Vec<&[f32]> = vec![left];
@@ -390,8 +404,21 @@ mod tests {
     #[test]
     fn pitch_correct_returns_both_channels() {
         let x: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.0563).sin() * 0.3).collect();
-        assert_eq!(pitch_correct(&x, Some(x.clone()), 48_000.0, 0, 0, 1.0, 0.0).len(), 48_000);
-        assert_eq!(pitch_correct(&x, None, 48_000.0, 0, 1, 1.0, 0.0).len(), 24_000);
+        assert_eq!(pitch_correct(&x, Some(x.clone()), 48_000.0, 0, 0, 1.0, 0.0, 0.1).len(), 48_000);
+        assert_eq!(pitch_correct(&x, None, 48_000.0, 0, 1, 1.0, 0.0, 0.1).len(), 24_000);
+    }
+
+    #[test]
+    fn bounce_returns_both_channels_of_the_whole_mix() {
+        let mut e = WasmEngine::new(48_000.0);
+        e.add_track(vec![0.5; 100], None, 50.0);
+        assert!(e.set_pan(0, 1.0));
+        let out = e.bounce();
+        assert_eq!(out.len(), 300);
+        let (l, r) = out.split_at(150);
+        assert!(l.iter().all(|&s| s == 0.0));
+        assert!(r[..50].iter().all(|&s| s == 0.0));
+        assert!(r[50..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
     }
 
     #[test]

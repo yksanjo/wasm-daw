@@ -202,6 +202,32 @@ impl Engine {
         self.finish_stop_if_faded();
     }
 
+    /// Render the whole mix offline ("bounce"), from frame 0 to the end of
+    /// the last track, exactly as playback sounds: current volume, pan,
+    /// mute/solo and effects, all already settled at frame 0, and no loop.
+    /// Allocates the output: call it on an offline engine (in a worker),
+    /// never the one playing on the audio thread.
+    pub fn bounce(&mut self) -> (Vec<f32>, Vec<f32>) {
+        const BLOCK: usize = 4096;
+        let total = self.mixer.duration_frames();
+
+        self.mixer.settle();
+        self.transport.set_loop_enabled(false);
+        self.transport.stop();
+        self.transport.play();
+        self.pending_stop = None;
+        self.master.reset(1.0);
+
+        let mut left = vec![0.0f32; total];
+        let mut right = vec![0.0f32; total];
+        for (l, r) in left.chunks_mut(BLOCK).zip(right.chunks_mut(BLOCK)) {
+            self.process(l, r);
+        }
+        self.transport.stop();
+        self.master.reset(0.0);
+        (left, right)
+    }
+
     fn finish_stop_if_faded(&mut self) {
         if self.master.is_ramping() {
             return;
@@ -446,5 +472,48 @@ mod tests {
             Err(EngineError::InvalidLoopRegion)
         );
         assert_eq!(e.transport().loop_region(), (0, 0));
+    }
+
+    #[test]
+    fn bounce_renders_whole_mix_from_frame_zero_at_full_level() {
+        // Default smoothing: a bounce must not fade in or glide.
+        let mut e = Engine::new(SR);
+        e.add_track(Track::mono(vec![0.5; 1000])).unwrap();
+        e.add_track(Track::mono(vec![0.25; 500]).with_start(2000)).unwrap();
+        e.apply(Command::SetVolume { track: 0, value: 0.5 }).unwrap();
+        e.apply(Command::SetPan { track: 0, value: -1.0 }).unwrap();
+        e.apply(Command::SetLoopRegion { start: 0, end: 100 }).unwrap();
+        e.apply(Command::SetLoopEnabled(true)).unwrap();
+        e.apply(Command::Seek(777)).unwrap();
+        let (l, r) = e.bounce();
+        assert_eq!(l.len(), 2500);
+        assert_eq!((l[0], r[0]), (0.25, 0.0), "first sample at full level");
+        assert!(l[..1000].iter().all(|&s| s == 0.25));
+        assert!(l[1000..2000].iter().chain(&r[1000..2000]).all(|&s| s == 0.0));
+        let c = 0.25 * FRAC_1_SQRT_2;
+        assert!(l[2000..].iter().chain(&r[2000..]).all(|&s| (s - c).abs() < 1e-6));
+        assert!(!e.is_playing());
+    }
+
+    #[test]
+    fn bounce_respects_mute_and_applies_settled_eq() {
+        let mut e = Engine::new(SR);
+        e.add_track(Track::mono(vec![0.5; 1000])).unwrap();
+        e.add_track(Track::mono(vec![0.9; 1000])).unwrap();
+        e.apply(Command::SetMute { track: 1, muted: true }).unwrap();
+        let params = EqBand { freq: 100.0, gain_db: 12.0, q: 4.0 };
+        e.apply(Command::SetEqBand { track: 0, band: 1, params }).unwrap();
+        let (l, _) = e.bounce();
+        assert_eq!(l.len(), 1000);
+        // Same as a fresh track with the EQ already in place.
+        let mut eq = crate::Eq::new(SR);
+        eq.set_band(1, params);
+        eq.settle();
+        let mut a = vec![0.5f32; 1000];
+        let mut b = a.clone();
+        eq.process(&mut a, &mut b);
+        for i in 0..1000 {
+            assert!((l[i] - a[i] * FRAC_1_SQRT_2).abs() < 1e-5, "frame {i}");
+        }
     }
 }

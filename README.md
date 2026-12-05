@@ -304,6 +304,17 @@ the real-time budget in the browser** (129 µs per 128-frame block vs
 cargo test --release -p daw-engine --test perf -- --ignored --nocapture
 ```
 
+## Export (bounce)
+
+**⤓ Export WAV** renders the whole song, from 0:00 to the end of the last
+track, to a 24-bit stereo WAV at the session's sample rate. The file
+includes every track's volume, EQ, compressor and pitch correction, so it
+matches what you hear. It's rendered by a separate copy of the engine in
+a Web Worker (`bounce-worker.ts`, `Engine::bounce`), faster than real
+time, so the audio thread is never touched. Chrome and Edge show a
+"Save as" dialog; other browsers save to Downloads. If the mix would clip,
+it's lowered to a −0.3 dBFS peak and the status line says by how much.
+
 ## Run the engine tests
 
 ```sh

@@ -146,6 +146,13 @@ impl Track {
         ))
     }
 
+    /// Finish all parameter ramps and glides instantly (offline rendering).
+    pub(crate) fn settle(&mut self) {
+        self.gain_l.reset(self.gain_l.target());
+        self.gain_r.reset(self.gain_r.target());
+        self.eq.settle();
+    }
+
     pub(crate) fn set_ramp_len(&mut self, ramp_len: u32) {
         self.gain_l.set_ramp_len(ramp_len);
         self.gain_r.set_ramp_len(ramp_len);

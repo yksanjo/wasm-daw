@@ -96,3 +96,11 @@ button.small { font-size: 12px; padding: 3px 10px; border-radius: 6px; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
 .pitch-status { font-size: 11px; color: var(--ok); }
 .fx-note { font-size: 11px; color: var(--dim); margin: 10px 0 0; }
+.presets { display: flex; gap: 4px; margin-bottom: 10px; }
+.presets .preset { flex: 1; padding: 4px 0; }
+.presets .preset.active { background: var(--accent); border-color: var(--accent); color: white; }
+
+/* export */
+.export-message { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--dim); }
+.export-message.ok { color: var(--ok); }
+.export-message.err { color: var(--err); }

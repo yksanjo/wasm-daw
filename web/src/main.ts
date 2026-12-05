@@ -4,6 +4,7 @@
 import "./style.css";
 import { EngineNode } from "./audio/engine-node";
 import { computePeaks, decodeFile, initMainThreadWasm, PEAK_BUCKET } from "./audio/loader";
+import { bounce, chooseSaveTarget, initBounceWorker, type BounceTrack } from "./audio/bounce";
 import { correctPitch, initPitchWorker } from "./audio/pitch";
 import { MAX_TRACKS, type CompressorSettings, type FromWorklet } from "./audio/protocol";
 import { Recorder } from "./audio/recorder";
@@ -21,6 +22,9 @@ interface TrackRow extends Lane {
   /** Main-thread copy of the original audio (pitch correction always starts
    *  from it, so re-applying never compounds, and Restore is exact). */
   source?: { left: Float32Array<ArrayBuffer>; right?: Float32Array<ArrayBuffer> };
+  /** Main-thread copy of the pitch-corrected audio, while applied (export
+   *  renders from it, so the file matches what you hear). */
+  corrected?: { left: Float32Array<ArrayBuffer>; right?: Float32Array<ArrayBuffer> };
   fx: FxState;
 }
 
@@ -30,6 +34,8 @@ interface PitchState {
   scale: number;
   amount: number;
   retuneMs: number;
+  /** Semitones of hysteresis before changing note. */
+  noteHold: number;
   applied: boolean;
   busy: boolean;
   message: string;
@@ -43,12 +49,25 @@ const EQ_BANDS = [
   { name: "High-mid", kind: "bell", freq: 2500, q: 1 },
   { name: "High", kind: "shelf", freq: 8000, q: 0.7 },
 ] as const;
+/** Pitch-correction presets, from transparent to hard robotic tuning. */
+const PITCH_PRESETS = [
+  { name: "Natural", hint: "gentle, keeps vibrato", amount: 0.8, retuneMs: 60, noteHold: 0.1 },
+  { name: "Tight", hint: "fast, polished pop", amount: 1, retuneMs: 12, noteHold: 0.1 },
+  { name: "Hard", hint: "instant snap, stair-step jumps, robotic", amount: 1, retuneMs: 0, noteHold: 0.15 },
+] as const;
+
+// Speed slider is squared so the fast (robotic) end gets most of the travel.
+const SPEED_MAX_MS = 200;
+const speedToSlider = (ms: number) => Math.sqrt(ms / SPEED_MAX_MS) * 100;
+const sliderToSpeed = (v: number) => Math.round(SPEED_MAX_MS * (v / 100) ** 2);
+const fmtSpeed = (ms: number) => (ms === 0 ? "0 ms · robot" : `${ms} ms`);
+
 const NOTE_NAMES = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
 
 const defaultFx = (): FxState => ({
   eq: EQ_BANDS.map((b) => ({ freq: b.freq, gainDb: 0, q: b.q })),
   comp: { enabled: false, thresholdDb: -18, ratio: 4, attackMs: 5, releaseMs: 120, makeupDb: 0 },
-  pitch: { root: 0, scale: 0, amount: 1, retuneMs: 20, applied: false, busy: false, message: "" },
+  pitch: { root: 0, scale: 0, amount: 1, retuneMs: 20, noteHold: 0.1, applied: false, busy: false, message: "" },
 });
 
 const fxActive = (fx: FxState) =>
@@ -108,6 +127,7 @@ async function init() {
   engine = await EngineNode.create(ctx);
   initMainThreadWasm(engine.module);
   initPitchWorker(engine.module);
+  initBounceWorker(engine.module);
 
   analyser = ctx.createAnalyser();
   analyser.fftSize = 2048;
@@ -408,6 +428,9 @@ function render() {
   timeline.setLanes(rows, durationFrames);
   $("duration").textContent = formatTime(durationFrames / ctx.sampleRate);
   for (const id of ["play", "stop"]) $<HTMLButtonElement>(id).disabled = !hasTracks() && !rec;
+  const exportBtn = $<HTMLButtonElement>("export");
+  exportBtn.disabled = !hasTracks() || !!rec || exporting || rows.some((r) => r.fx.pitch.busy);
+  exportBtn.textContent = exporting ? "Exporting…" : "⤓ Export WAV";
 
   const recBtn = $<HTMLButtonElement>("record");
   recBtn.classList.toggle("active", !!rec);
@@ -637,19 +660,45 @@ function renderInspector() {
   const actions = document.createElement("div");
   actions.className = "actions";
   actions.append(apply, restore, status);
+  const presets = document.createElement("div");
+  presets.className = "presets";
+  const presetButtons = PITCH_PRESETS.map((pr) => {
+    const b = document.createElement("button");
+    b.className = "small preset";
+    b.textContent = pr.name;
+    b.title = pr.hint;
+    b.onclick = () => {
+      Object.assign(p, { amount: pr.amount, retuneMs: pr.retuneMs, noteHold: pr.noteHold });
+      renderInspector();
+    };
+    presets.append(b);
+    return { b, pr };
+  });
+  const markCustom = () => {
+    for (const { b, pr } of presetButtons) {
+      b.classList.toggle("active", pr.amount === p.amount && pr.retuneMs === p.retuneMs && pr.noteHold === p.noteHold);
+    }
+  };
+  markCustom();
   const pitch = section(
     "Pitch correction",
     pick("Key", NOTE_NAMES, p.root, (v) => (p.root = v)),
     pick("Scale", ["Chromatic", "Major", "Minor"], p.scale, (v) => (p.scale = v)),
+    presets,
     knob({ label: "Amount", min: 0, max: 100, step: 1, value: p.amount * 100, reset: 100,
-      format: (v) => `${Math.round(v)}%`, onInput: (v) => (p.amount = v / 100) }),
-    knob({ label: "Speed", min: 0, max: 200, step: 1, value: p.retuneMs, reset: 20,
-      format: (v) => (v === 0 ? "hard" : `${Math.round(v)} ms`), onInput: (v) => (p.retuneMs = v) }),
+      format: (v) => `${Math.round(v)}%`, onInput: (v) => { p.amount = v / 100; markCustom(); } }),
+    knob({ label: "Speed", min: 0, max: 100, step: 0.5, value: p.retuneMs, reset: 20, format: fmtSpeed,
+      toSlider: speedToSlider, fromSlider: sliderToSpeed,
+      onInput: (v) => { p.retuneMs = v; markCustom(); } }),
+    knob({ label: "Hold", min: 0, max: 50, step: 1, value: p.noteHold * 100, reset: 10,
+      format: (v) => `${Math.round(v)}¢`, onInput: (v) => { p.noteHold = v / 100; markCustom(); } }),
     actions,
   );
   const note = document.createElement("p");
   note.className = "fx-note";
-  note.textContent = "Processed after recording, so it adds no latency or CPU during playback.";
+  note.textContent =
+    "Hard = instant snapping for the robotic auto-tune sound; sing slides between notes to hear the stair steps. " +
+    "Set the key/scale to your song. Processed after recording: no latency or CPU during playback.";
   pitch.append(note);
 
   body.replaceChildren(eq, comp, pitch);
@@ -696,11 +745,15 @@ async function applyPitch(r: TrackRow) {
       scale: p.scale,
       amount: p.amount,
       retuneMs: p.retuneMs,
+      noteHold: p.noteHold,
     });
+    const corrected = { left: res.left.slice(), right: res.right?.slice() };
     await replaceAudio(r, res.left, res.right);
+    r.corrected = corrected;
     p.applied = true;
     const scale = p.scale === 0 ? "chromatic" : `${NOTE_NAMES[p.root]} ${p.scale === 1 ? "major" : "minor"}`;
-    p.message = `✓ ${scale} · ${(res.ms / 1000).toFixed(2)} s`;
+    const style = PITCH_PRESETS.find((pr) => pr.retuneMs === p.retuneMs && pr.amount === p.amount)?.name ?? "custom";
+    p.message = `✓ ${style} · ${scale} · ${(res.ms / 1000).toFixed(2)} s`;
   } catch (e) {
     p.message = `failed: ${errorText(e)}`;
   }
@@ -716,6 +769,7 @@ async function restorePitch(r: TrackRow) {
   renderInspector();
   try {
     await replaceAudio(r, r.source.left.slice(), r.source.right?.slice());
+    r.corrected = undefined;
     p.applied = false;
     p.message = "original restored";
   } catch (e) {
@@ -761,12 +815,67 @@ function frameLoop() {
   requestAnimationFrame(frameLoop);
 }
 
+// ------------------------------------------------------------------ export
+
+let exporting = false;
+
+function exportMessage(text: string, kind: "ok" | "err" | "" = "") {
+  const el = $("export-message");
+  el.textContent = text;
+  el.className = `export-message ${kind}`;
+  el.hidden = !text;
+}
+
+/** Bounce the mix (everything you hear: volume, EQ, compressor, pitch
+ *  correction) to a 24-bit WAV, in a worker, and save it. */
+async function exportMix() {
+  if (exporting || !hasTracks() || rec || rows.some((r) => r.fx.pitch.busy)) return;
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const name = `mix-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.wav`;
+  // Ask where to save first: the dialog is only allowed right after a click.
+  const target = await chooseSaveTarget(name);
+  if (!target) return; // cancelled
+  exporting = true;
+  exportMessage("Rendering mix…");
+  render();
+  try {
+    const tracks: BounceTrack[] = [];
+    for (const r of rows) {
+      if (r.status !== "ready" || !r.source) continue;
+      const audio = r.fx.pitch.applied && r.corrected ? r.corrected : r.source;
+      tracks.push({
+        left: audio.left.slice(),
+        right: audio.right?.slice(),
+        start: r.start ?? 0,
+        volume: dbToGain(r.volumeDb ?? 0),
+        eq: r.fx.eq.map((b) => ({ ...b })),
+        comp: { ...r.fx.comp },
+      });
+    }
+    const res = await bounce(ctx.sampleRate, tracks);
+    await target.save(res.wav);
+    const secs = res.frames / ctx.sampleRate;
+    const where = target.name ? `Saved ${target.name}` : `Downloaded ${name} (check your Downloads folder)`;
+    const level = res.protectionDb < 0
+      ? ` · mix peaked at +${res.peakDb.toFixed(1)} dB, lowered ${(-res.protectionDb).toFixed(1)} dB so it doesn't clip`
+      : ` · peak ${res.peakDb.toFixed(1)} dBFS`;
+    exportMessage(`✓ ${where} · ${formatTime(secs)} · 24-bit WAV · rendered in ${res.ms < 1000 ? `${Math.max(1, Math.round(res.ms))} ms` : `${(res.ms / 1000).toFixed(1)} s`}${level}`, "ok");
+  } catch (e) {
+    target.cancel();
+    exportMessage(`Export failed: ${errorText(e)}`, "err");
+  }
+  exporting = false;
+  render();
+}
+
 // ------------------------------------------------------------------ wiring
 
 $("play").onclick = togglePlay;
 $("insp-close").onclick = () => selectTrack(null);
 $("stop").onclick = stop;
 $("record").onclick = toggleRecord;
+$("export").onclick = () => void exportMix();
 $("choose").onclick = () => $<HTMLInputElement>("file-input").click();
 $<HTMLInputElement>("file-input").onchange = (e) => {
   const input = e.target as HTMLInputElement;
