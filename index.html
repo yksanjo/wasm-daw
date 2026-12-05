@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>wasm-daw</title>
+    <script type="module" crossorigin src="./index-D5QKxv77.js"></script>
+    <link rel="stylesheet" crossorigin href="./index-5yQBGKXb.css">
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>wasm-daw</h1>
+        <p class="sub">Step 4 + recording · timeline, seek, record vocals over your tracks</p>
+      </div>
+      <span id="status" class="status">loading engine…</span>
+    </header>
+
+    <section class="panel transport">
+      <div class="buttons">
+        <button id="play" class="primary" disabled title="Play / pause (Space)">▶ Play</button>
+        <button id="stop" disabled title="Stop and rewind (Enter)">■ Stop</button>
+        <button id="record" class="record" disabled title="Record from the microphone into a new track (R)">● Rec</button>
+      </div>
+      <div class="time"><span id="time">0:00.000</span><span class="dur"> / <span id="duration">0:00.000</span></span></div>
+      <div class="meter" title="output level"><div id="meter-fill"></div></div>
+      <div class="rec-settings">
+        <span>🎧 Use headphones when recording, so the mic doesn't pick up the backing track.</span>
+        <span class="latency">Latency compensation: <span id="latency-auto">0 ms</span> auto +
+          <input id="latency-offset" type="number" step="1" value="0" title="Extra offset in ms. Increase it if takes sound late." /> ms</span>
+      </div>
+      <p id="rec-message" class="rec-message" hidden></p>
+    </section>
+
+    <section class="panel arrange-panel">
+      <div id="arrange" class="arrange" hidden>
+        <div class="headers">
+          <div class="ruler-spacer"></div>
+          <div id="lane-headers"></div>
+        </div>
+        <div class="lanes"><canvas id="timeline"></canvas></div>
+      </div>
+      <div id="dropzone" class="dropzone">
+        <p><strong>Drop audio files here</strong> (WAV, MP3, FLAC, OGG, AAC…)</p>
+        <p>or <button id="choose">Choose files…</button></p>
+        <input id="file-input" type="file" accept="audio/*" multiple hidden />
+      </div>
+    </section>
+
+    <p class="hint">Click or drag on the timeline to seek · Space play/pause · Enter stop · R record</p>
+
+    <div id="drop-overlay" class="drop-overlay" hidden>Drop to add tracks</div>
+
+  </body>
+</html>
