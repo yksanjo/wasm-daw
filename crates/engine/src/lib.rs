@@ -10,21 +10,29 @@
 //! handed over), which the host must call outside the time-critical path
 //! or accept a one-off cost. `tests/no_alloc.rs` enforces this.
 
+mod biquad;
+mod compressor;
 mod engine;
+mod eq;
 mod error;
 mod mixer;
 mod pan;
 mod peaks;
+mod pitch;
 mod resample;
 mod smoother;
 mod track;
 mod transport;
 
+pub use biquad::{Coeffs, State as BiquadState};
+pub use compressor::{Compressor, CompressorParams};
+pub use eq::{Eq, EqBand, EQ_BANDS, EQ_DEFAULTS, EQ_MAX_GAIN_DB};
 pub use engine::{Command, Engine, DEFAULT_SMOOTHING_MS};
 pub use error::EngineError;
 pub use mixer::{Mixer, MAX_TRACKS, MAX_VOLUME};
 pub use pan::equal_power_gains;
 pub use peaks::peaks;
+pub use pitch::{correct_pitch, detect_pitch, scale_mask, PitchSettings, PitchTrack, Scale};
 pub use resample::resample;
 pub use smoother::Smoothed;
 pub use track::Track;

@@ -5,7 +5,7 @@
 //! This file deliberately contains a single test so no other test thread can
 //! allocate while the counter is armed.
 
-use daw_engine::{Command, Engine, Track};
+use daw_engine::{Command, CompressorParams, Engine, EqBand, Track};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -61,6 +61,22 @@ fn process_and_apply_never_allocate() {
         let _ = engine.apply(Command::SetMute { track: t, muted: i % 7 == 0 });
         let _ = engine.apply(Command::SetSolo { track: t, soloed: i % 11 == 0 });
         let _ = engine.apply(Command::SetVolume { track: 99, value: 1.0 }); // error path
+        // Effects: EQ gains glide on and off, compressor toggles.
+        let gain_db = if i % 300 < 150 { ((i % 25) as f32) - 12.0 } else { 0.0 };
+        let _ = engine.apply(Command::SetEqBand {
+            track: t,
+            band: i % 4,
+            params: EqBand { freq: 100.0 + (i % 50) as f32 * 150.0, gain_db, q: 1.0 },
+        });
+        let _ = engine.apply(Command::SetCompressor {
+            track: t,
+            params: CompressorParams {
+                enabled: i % 200 < 120,
+                threshold_db: -30.0,
+                ratio: 4.0,
+                ..Default::default()
+            },
+        });
         if i % 97 == 0 {
             let _ = engine.apply(Command::Seek((i * 37) as u64));
         }

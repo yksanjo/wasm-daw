@@ -6,6 +6,7 @@
   "scripts": {
     "wasm": "wasm-pack build ../crates/engine-wasm --target web --out-dir ../../web/src/wasm --release",
     "dev": "vite",
+    "start": "npm run wasm && vite --open",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"

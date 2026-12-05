@@ -139,6 +139,14 @@ UI ◄── {type:"playhead", frame} (≤ 30/s) ──────────�
 
 ## Run it
 
+One shot (builds the engine, starts the server, opens the browser):
+
+```sh
+cd ~/wasm-daw/web && npm start
+```
+
+Or step by step:
+
 ```sh
 cd web
 npm install
@@ -271,6 +279,30 @@ cargo test -p daw-collab     # unit tests + two real iroh peers on loopback
 | `wasm32-unknown-unknown` target | step 2+ | `rustup target add wasm32-unknown-unknown` |
 | wasm-pack | step 2+ | `cargo install wasm-pack` |
 | Node.js ≥ 18 | step 2+ | https://nodejs.org |
+
+## Effects (EQ, compressor, pitch correction)
+
+Click **FX** on a track to open its effects panel. Speed and zero added
+latency are the design rules:
+
+| Effect | Where it runs | Latency | Cost |
+|---|---|---|---|
+| 4-band EQ (`eq.rs`, `biquad.rs`): low shelf, 2 bells, high shelf | audio thread, per track | none (IIR) | a band at 0 dB is skipped |
+| Compressor (`compressor.rs`): feedforward, soft knee, stereo-linked | audio thread, per track | none (no look-ahead) | gain maths every 16 samples; off = free |
+| Pitch correction (`pitch.rs`): YIN detection + PSOLA shift | Web Worker, after the take | none at playback | 0 during playback |
+
+Order per track: EQ → compressor → volume/pan. Parameter changes glide, so
+moving a knob doesn't click. Pitch correction always starts from the
+original audio (kept on the main thread), so re-applying never compounds
+and **Restore original** is exact.
+
+Measured: 16 tracks with all EQ bands and the compressor on use **4.8% of
+the real-time budget in the browser** (129 µs per 128-frame block vs
+2667 µs). Pitch-correcting a 3-minute take takes ~0.8 s (native).
+
+```sh
+cargo test --release -p daw-engine --test perf -- --ignored --nocapture
+```
 
 ## Run the engine tests
 

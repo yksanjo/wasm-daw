@@ -63,6 +63,12 @@ class EngineProcessor extends AudioWorkletProcessor {
       }
       return;
     }
+    if (msg.type === "replaceAudio") {
+      // Allocates and frees the old buffers: also kept out of process().
+      const ok = this.engine.replace_track(msg.track, msg.left, msg.right ?? null) === 0;
+      this.post({ type: "audioReplaced", requestId: msg.requestId, ok });
+      return;
+    }
     this.queue.push(msg); // applied at the start of the next block
   }
 
@@ -79,6 +85,12 @@ class EngineProcessor extends AudioWorkletProcessor {
       case "setPan": e.set_pan(cmd.track, cmd.value); return;
       case "setMute": e.set_mute(cmd.track, cmd.muted); return;
       case "setSolo": e.set_solo(cmd.track, cmd.soloed); return;
+      case "setEqBand": e.set_eq_band(cmd.track, cmd.band, cmd.freq, cmd.gainDb, cmd.q); return;
+      case "setCompressor": {
+        const p = cmd.params;
+        e.set_compressor(cmd.track, p.enabled, p.thresholdDb, p.ratio, p.attackMs, p.releaseMs, p.makeupDb);
+        return;
+      }
     }
   }
 
@@ -109,7 +121,14 @@ class EngineProcessor extends AudioWorkletProcessor {
       this.sinceReport = 0;
       this.lastPlaying = playing;
       this.lastFrame = frame;
-      this.post({ type: "playhead", frame, playing, contextFrame: currentFrame + frames });
+      let gainReduction: number[] | undefined;
+      if (playing) {
+        gainReduction = [];
+        for (let i = 0, n = this.engine.track_count(); i < n; i++) {
+          gainReduction.push(this.engine.gain_reduction_db(i));
+        }
+      }
+      this.post({ type: "playhead", frame, playing, contextFrame: currentFrame + frames, gainReduction });
     }
     return true;
   }

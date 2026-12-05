@@ -4,7 +4,8 @@
 import "./style.css";
 import { EngineNode } from "./audio/engine-node";
 import { computePeaks, decodeFile, initMainThreadWasm, PEAK_BUCKET } from "./audio/loader";
-import { MAX_TRACKS, type FromWorklet } from "./audio/protocol";
+import { correctPitch, initPitchWorker } from "./audio/pitch";
+import { MAX_TRACKS, type CompressorSettings, type FromWorklet } from "./audio/protocol";
 import { Recorder } from "./audio/recorder";
 import { formatTime, laneColor, RECORD_COLOR, Timeline, type Lane } from "./ui/timeline";
 
@@ -15,7 +16,50 @@ interface TrackRow extends Lane {
   channels?: number;
   resampledFrom?: number;
   recorded?: boolean;
+  /** Fader position in dB (VOLUME_MIN_DB = silent). */
+  volumeDb?: number;
+  /** Main-thread copy of the original audio (pitch correction always starts
+   *  from it, so re-applying never compounds, and Restore is exact). */
+  source?: { left: Float32Array<ArrayBuffer>; right?: Float32Array<ArrayBuffer> };
+  fx: FxState;
 }
+
+interface EqBandState { freq: number; gainDb: number; q: number }
+interface PitchState {
+  root: number;
+  scale: number;
+  amount: number;
+  retuneMs: number;
+  applied: boolean;
+  busy: boolean;
+  message: string;
+}
+interface FxState { eq: EqBandState[]; comp: CompressorSettings; pitch: PitchState }
+
+/** Must match daw_engine::EQ_DEFAULTS. */
+const EQ_BANDS = [
+  { name: "Low", kind: "shelf", freq: 100, q: 0.7 },
+  { name: "Low-mid", kind: "bell", freq: 400, q: 1 },
+  { name: "High-mid", kind: "bell", freq: 2500, q: 1 },
+  { name: "High", kind: "shelf", freq: 8000, q: 0.7 },
+] as const;
+const NOTE_NAMES = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+
+const defaultFx = (): FxState => ({
+  eq: EQ_BANDS.map((b) => ({ freq: b.freq, gainDb: 0, q: b.q })),
+  comp: { enabled: false, thresholdDb: -18, ratio: 4, attackMs: 5, releaseMs: 120, makeupDb: 0 },
+  pitch: { root: 0, scale: 0, amount: 1, retuneMs: 20, applied: false, busy: false, message: "" },
+});
+
+const fxActive = (fx: FxState) =>
+  fx.eq.some((b) => b.gainDb !== 0) || fx.comp.enabled || fx.pitch.applied;
+
+/** Fader range. +6 dB ≈ the engine's MAX_VOLUME (2.0); the bottom is -inf. */
+const VOLUME_MIN_DB = -60;
+const VOLUME_MAX_DB = 6;
+const dbToGain = (db: number) => (db <= VOLUME_MIN_DB ? 0 : 10 ** (db / 20));
+const formatDb = (db: number) =>
+  db <= VOLUME_MIN_DB ? "-∞ dB" : `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`;
 
 /** Timeline position `frame` at AudioContext frame `contextFrame`. */
 type ClockMap = { frame: number; contextFrame: number };
@@ -30,6 +74,9 @@ let timeline: Timeline;
 let recorder: Recorder | null = null;
 const rows: TrackRow[] = [];
 let nextId = 1;
+let nextRequest = 1;
+/** Track whose effects are shown in the FX panel. */
+let selectedId: number | null = null;
 let takeCount = 0;
 let durationFrames = 0;
 let playing = false;
@@ -60,6 +107,7 @@ async function init() {
   ctx = new AudioContext({ latencyHint: "interactive" });
   engine = await EngineNode.create(ctx);
   initMainThreadWasm(engine.module);
+  initPitchWorker(engine.module);
 
   analyser = ctx.createAnalyser();
   analyser.fftSize = 2048;
@@ -122,7 +170,7 @@ function flash(message: string) {
 
 function addFiles(files: Iterable<File>) {
   for (const file of files) {
-    const row: TrackRow = { id: nextId++, name: file.name, status: "loading" };
+    const row: TrackRow = { id: nextId++, name: file.name, status: "loading", fx: defaultFx() };
     rows.push(row);
     // One file at a time keeps peak memory bounded.
     loadQueue = loadQueue.then(() => loadOne(row, file));
@@ -157,6 +205,8 @@ async function commitTrack(
   start: number,
 ) {
   const frames = left.length;
+  // Keep an untouched copy for pitch correction before the buffers move.
+  row.source = { left: left.slice(), right: right?.slice() };
   const reply = engine.next(
     (m): m is Extract<FromWorklet, { type: "trackAdded" | "trackError" }> =>
       (m.type === "trackAdded" || m.type === "trackError") && m.requestId === row.id,
@@ -225,6 +275,7 @@ async function startRecording() {
     start: Math.round(timeline.currentFrame()),
     frames: 0,
     peaks: new Float32Array(2048),
+    fx: defaultFx(),
   };
   rows.push(row);
   rec = { row, map: null, firstContextFrame: null, peaks: row.peaks!, peakCount: 0 };
@@ -300,6 +351,7 @@ const toggleRecord = () => (rec ? stopRecording("pause") : startRecording());
 
 function onMessage(msg: FromWorklet) {
   if (msg.type !== "playhead") return;
+  updateGainReduction(msg.gainReduction);
   timeline.setPlayhead(msg.frame, msg.playing);
   if (msg.playing !== playing) {
     playing = msg.playing;
@@ -337,6 +389,18 @@ function render() {
       info.className = "info";
       info.textContent = infoText(r);
       el.append(name, info);
+      el.classList.toggle("selected", r.id === selectedId);
+      if (r.status === "ready" && r.index !== undefined) {
+        const controls = volumeControl(r);
+        const fxBtn = document.createElement("button");
+        fxBtn.className = "fx-btn";
+        fxBtn.classList.toggle("on", fxActive(r.fx));
+        fxBtn.textContent = "FX";
+        fxBtn.title = "EQ, compressor, pitch correction";
+        fxBtn.onclick = () => selectTrack(selectedId === r.id ? null : r.id);
+        controls.append(fxBtn);
+        el.append(controls);
+      }
       return el;
     }),
   );
@@ -349,6 +413,317 @@ function render() {
   recBtn.classList.toggle("active", !!rec);
   recBtn.textContent = rec ? "■ Stop rec" : "● Rec";
   updateLatencyText();
+}
+
+/** Per-track volume fader (dB). Double-click resets to 0 dB. */
+function volumeControl(r: TrackRow): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "volume";
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = String(VOLUME_MIN_DB);
+  slider.max = String(VOLUME_MAX_DB);
+  slider.step = "0.5";
+  slider.value = String(r.volumeDb ?? 0);
+  slider.title = "Volume (double-click to reset)";
+  slider.setAttribute("aria-label", `${r.name} volume`);
+  const readout = document.createElement("span");
+  readout.className = "db";
+  readout.textContent = formatDb(r.volumeDb ?? 0);
+
+  const set = (db: number) => {
+    r.volumeDb = db;
+    slider.value = String(db);
+    readout.textContent = formatDb(db);
+    engine.send({ type: "setVolume", track: r.index!, value: dbToGain(db) });
+  };
+  slider.oninput = () => set(Number(slider.value));
+  slider.ondblclick = () => set(0);
+  wrap.append(slider, readout);
+  return wrap;
+}
+
+// ---------------------------------------------------------------- FX panel
+
+function selectTrack(id: number | null) {
+  selectedId = id;
+  render();
+  renderInspector();
+}
+
+const selectedRow = () => rows.find((r) => r.id === selectedId && r.status === "ready");
+
+/** Re-render just the FX buttons (cheap; doesn't touch the panel). */
+function refreshFxButtons() {
+  for (const r of rows) {
+    const b = document.querySelector(`.lane-header[data-id="${r.id}"] .fx-btn`);
+    b?.classList.toggle("on", fxActive(r.fx));
+  }
+}
+
+function sendEq(r: TrackRow, band: number) {
+  const b = r.fx.eq[band];
+  engine.send({ type: "setEqBand", track: r.index!, band, freq: b.freq, gainDb: b.gainDb, q: b.q });
+  refreshFxButtons();
+}
+
+function sendComp(r: TrackRow) {
+  engine.send({ type: "setCompressor", track: r.index!, params: { ...r.fx.comp } });
+  refreshFxButtons();
+}
+
+/** A labelled slider. `toSlider`/`fromSlider` map values (e.g. log frequency). */
+function knob(opts: {
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  format: (v: number) => string;
+  onInput: (v: number) => void;
+  reset?: number;
+  toSlider?: (v: number) => number;
+  fromSlider?: (s: number) => number;
+}): HTMLElement {
+  const to = opts.toSlider ?? ((v) => v);
+  const from = opts.fromSlider ?? ((v) => v);
+  const wrap = document.createElement("label");
+  wrap.className = "knob";
+  const name = document.createElement("span");
+  name.textContent = opts.label;
+  const input = document.createElement("input");
+  input.type = "range";
+  input.min = String(opts.min);
+  input.max = String(opts.max);
+  input.step = String(opts.step);
+  input.value = String(to(opts.value));
+  const readout = document.createElement("span");
+  readout.className = "readout";
+  readout.textContent = opts.format(opts.value);
+  const set = (v: number) => {
+    readout.textContent = opts.format(v);
+    opts.onInput(v);
+  };
+  input.oninput = () => set(from(Number(input.value)));
+  if (opts.reset !== undefined) {
+    input.title = "Double-click to reset";
+    input.ondblclick = () => {
+      input.value = String(to(opts.reset!));
+      set(opts.reset!);
+    };
+  }
+  wrap.append(name, input, readout);
+  return wrap;
+}
+
+const fmtHz = (f: number) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10_000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
+const fmtDb = (d: number) => `${d > 0 ? "+" : ""}${d.toFixed(1)} dB`;
+// Log frequency slider: 0..1000 ↔ 20 Hz..20 kHz.
+const freqToSlider = (f: number) => (1000 * Math.log(f / 20)) / Math.log(1000);
+const sliderToFreq = (s: number) => 20 * Math.pow(1000, s / 1000);
+
+function section(title: string, ...children: (HTMLElement | string)[]): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "fx";
+  const h = document.createElement("h3");
+  h.append(title);
+  el.append(h, ...children);
+  return el;
+}
+
+function renderInspector() {
+  const panel = $("inspector");
+  const r = selectedRow();
+  panel.hidden = !r;
+  if (!r) return;
+  $("insp-title").textContent = r.name;
+  const body = $("insp-body");
+
+  // EQ
+  const eqBands = document.createElement("div");
+  eqBands.className = "eq-bands";
+  EQ_BANDS.forEach((def, i) => {
+    const b = r.fx.eq[i];
+    const col = document.createElement("div");
+    col.className = "eq-band";
+    const head = document.createElement("div");
+    head.className = "band-name";
+    head.textContent = def.name;
+    col.append(
+      head,
+      knob({
+        label: "Gain", min: -18, max: 18, step: 0.5, value: b.gainDb, reset: 0, format: fmtDb,
+        onInput: (v) => { b.gainDb = v; sendEq(r, i); },
+      }),
+      knob({
+        label: "Freq", min: 0, max: 1000, step: 1, value: b.freq, reset: def.freq, format: fmtHz,
+        toSlider: freqToSlider, fromSlider: sliderToFreq,
+        onInput: (v) => { b.freq = v; sendEq(r, i); },
+      }),
+    );
+    if (def.kind === "bell") {
+      col.append(knob({
+        label: "Q", min: 0.3, max: 8, step: 0.1, value: b.q, reset: def.q, format: (v) => v.toFixed(1),
+        onInput: (v) => { b.q = v; sendEq(r, i); },
+      }));
+    }
+    eqBands.append(col);
+  });
+  const eqReset = document.createElement("button");
+  eqReset.className = "small";
+  eqReset.textContent = "Flat";
+  eqReset.onclick = () => {
+    r.fx.eq = defaultFx().eq;
+    r.fx.eq.forEach((_, i) => sendEq(r, i));
+    renderInspector();
+  };
+  const eq = section("EQ", eqBands);
+  eq.querySelector("h3")!.append(eqReset);
+
+  // Compressor
+  const c = r.fx.comp;
+  const on = document.createElement("input");
+  on.type = "checkbox";
+  on.checked = c.enabled;
+  on.onchange = () => { c.enabled = on.checked; sendComp(r); updateGainReduction(); };
+  const onLabel = document.createElement("label");
+  onLabel.className = "toggle";
+  onLabel.append(on, " On");
+  const meter = document.createElement("div");
+  meter.className = "gr";
+  meter.innerHTML = `<span>Gain reduction</span><div class="gr-meter"><div id="gr-fill"></div></div><span id="gr-text" class="readout">0.0 dB</span>`;
+  const comp = section(
+    "Compressor",
+    knob({ label: "Threshold", min: -60, max: 0, step: 0.5, value: c.thresholdDb, reset: -18, format: fmtDb,
+      onInput: (v) => { c.thresholdDb = v; sendComp(r); } }),
+    knob({ label: "Ratio", min: 1, max: 20, step: 0.1, value: c.ratio, reset: 4, format: (v) => `${v.toFixed(1)}:1`,
+      onInput: (v) => { c.ratio = v; sendComp(r); } }),
+    knob({ label: "Attack", min: 0.1, max: 100, step: 0.1, value: c.attackMs, reset: 5, format: (v) => `${v.toFixed(1)} ms`,
+      onInput: (v) => { c.attackMs = v; sendComp(r); } }),
+    knob({ label: "Release", min: 10, max: 1000, step: 1, value: c.releaseMs, reset: 120, format: (v) => `${Math.round(v)} ms`,
+      onInput: (v) => { c.releaseMs = v; sendComp(r); } }),
+    knob({ label: "Makeup", min: 0, max: 24, step: 0.5, value: c.makeupDb, reset: 0, format: fmtDb,
+      onInput: (v) => { c.makeupDb = v; sendComp(r); } }),
+    meter,
+  );
+  comp.querySelector("h3")!.append(onLabel);
+
+  // Pitch correction
+  const p = r.fx.pitch;
+  const pick = (label: string, options: string[], value: number, onChange: (v: number) => void) => {
+    const wrap = document.createElement("label");
+    wrap.className = "knob";
+    const sel = document.createElement("select");
+    options.forEach((o, i) => sel.add(new Option(o, String(i), false, i === value)));
+    sel.onchange = () => onChange(Number(sel.value));
+    const name = document.createElement("span");
+    name.textContent = label;
+    wrap.append(name, sel);
+    return wrap;
+  };
+  const apply = document.createElement("button");
+  apply.className = "primary small";
+  apply.textContent = p.applied ? "Re-apply" : "Apply";
+  apply.disabled = p.busy;
+  apply.onclick = () => applyPitch(r);
+  const restore = document.createElement("button");
+  restore.className = "small";
+  restore.textContent = "Restore original";
+  restore.disabled = p.busy || !p.applied;
+  restore.onclick = () => restorePitch(r);
+  const status = document.createElement("span");
+  status.className = "pitch-status";
+  status.textContent = p.busy ? "correcting…" : p.message;
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  actions.append(apply, restore, status);
+  const pitch = section(
+    "Pitch correction",
+    pick("Key", NOTE_NAMES, p.root, (v) => (p.root = v)),
+    pick("Scale", ["Chromatic", "Major", "Minor"], p.scale, (v) => (p.scale = v)),
+    knob({ label: "Amount", min: 0, max: 100, step: 1, value: p.amount * 100, reset: 100,
+      format: (v) => `${Math.round(v)}%`, onInput: (v) => (p.amount = v / 100) }),
+    knob({ label: "Speed", min: 0, max: 200, step: 1, value: p.retuneMs, reset: 20,
+      format: (v) => (v === 0 ? "hard" : `${Math.round(v)} ms`), onInput: (v) => (p.retuneMs = v) }),
+    actions,
+  );
+  const note = document.createElement("p");
+  note.className = "fx-note";
+  note.textContent = "Processed after recording, so it adds no latency or CPU during playback.";
+  pitch.append(note);
+
+  body.replaceChildren(eq, comp, pitch);
+  updateGainReduction();
+}
+
+let lastGainReduction: number[] = [];
+function updateGainReduction(values?: number[]) {
+  if (values) lastGainReduction = values;
+  const r = selectedRow();
+  const fill = document.getElementById("gr-fill");
+  const text = document.getElementById("gr-text");
+  if (!r || !fill || !text) return;
+  const gr = r.fx.comp.enabled && playing ? (lastGainReduction[r.index!] ?? 0) : 0;
+  fill.style.width = `${Math.min(100, (-gr / 24) * 100)}%`;
+  text.textContent = `${gr.toFixed(1)} dB`;
+}
+
+/** Send new audio for a row to the engine (buffers are transferred). */
+async function replaceAudio(r: TrackRow, left: Float32Array<ArrayBuffer>, right?: Float32Array<ArrayBuffer>) {
+  const requestId = nextRequest++;
+  const peaks = computePeaks(left, right); // before the buffers move
+  const reply = engine.next(
+    (m): m is Extract<FromWorklet, { type: "audioReplaced" }> =>
+      m.type === "audioReplaced" && m.requestId === requestId,
+  );
+  engine.send({ type: "replaceAudio", requestId, track: r.index!, left, right },
+    right ? [left.buffer, right.buffer] : [left.buffer]);
+  if (!(await reply).ok) throw new Error("engine rejected the audio");
+  r.peaks = peaks;
+}
+
+async function applyPitch(r: TrackRow) {
+  const p = r.fx.pitch;
+  if (p.busy || !r.source) return;
+  p.busy = true;
+  renderInspector();
+  try {
+    const res = await correctPitch({
+      left: r.source.left.slice(),
+      right: r.source.right?.slice(),
+      sampleRate: ctx.sampleRate,
+      root: p.root,
+      scale: p.scale,
+      amount: p.amount,
+      retuneMs: p.retuneMs,
+    });
+    await replaceAudio(r, res.left, res.right);
+    p.applied = true;
+    const scale = p.scale === 0 ? "chromatic" : `${NOTE_NAMES[p.root]} ${p.scale === 1 ? "major" : "minor"}`;
+    p.message = `✓ ${scale} · ${(res.ms / 1000).toFixed(2)} s`;
+  } catch (e) {
+    p.message = `failed: ${errorText(e)}`;
+  }
+  p.busy = false;
+  render();
+  if (selectedId === r.id) renderInspector();
+}
+
+async function restorePitch(r: TrackRow) {
+  const p = r.fx.pitch;
+  if (p.busy || !r.source) return;
+  p.busy = true;
+  renderInspector();
+  try {
+    await replaceAudio(r, r.source.left.slice(), r.source.right?.slice());
+    p.applied = false;
+    p.message = "original restored";
+  } catch (e) {
+    p.message = `failed: ${errorText(e)}`;
+  }
+  p.busy = false;
+  render();
+  if (selectedId === r.id) renderInspector();
 }
 
 function updateHeaderInfo(r: TrackRow) {
@@ -389,6 +764,7 @@ function frameLoop() {
 // ------------------------------------------------------------------ wiring
 
 $("play").onclick = togglePlay;
+$("insp-close").onclick = () => selectTrack(null);
 $("stop").onclick = stop;
 $("record").onclick = toggleRecord;
 $("choose").onclick = () => $<HTMLInputElement>("file-input").click();
@@ -405,7 +781,11 @@ offsetInput.onchange = () => {
 };
 
 addEventListener("keydown", (e) => {
-  if (e.target instanceof HTMLInputElement || e.repeat) return;
+  // Text fields and menus get their own keys; a focused fader, checkbox or
+  // button still lets Space/Enter/R through.
+  const t = e.target;
+  const typing = t instanceof HTMLInputElement && t.type !== "range" && t.type !== "checkbox";
+  if (typing || t instanceof HTMLSelectElement || e.repeat) return;
   if (e.code === "KeyR") {
     e.preventDefault();
     toggleRecord();

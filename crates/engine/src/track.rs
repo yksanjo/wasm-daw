@@ -1,4 +1,7 @@
-use crate::{equal_power_gains, EngineError, Smoothed};
+use crate::{equal_power_gains, Compressor, EngineError, Eq, Smoothed};
+
+/// Effects work in chunks of this many frames, in stack buffers (no heap).
+const FX_CHUNK: usize = 256;
 
 /// One audio track: decoded stereo samples plus mix parameters.
 ///
@@ -18,6 +21,9 @@ pub struct Track {
     /// Effective per-channel gain (volume × pan law × audible), smoothed.
     gain_l: Smoothed,
     gain_r: Smoothed,
+    /// Insert effects, in order: EQ → compressor → volume/pan.
+    pub(crate) eq: Eq,
+    pub(crate) comp: Compressor,
 }
 
 impl Track {
@@ -38,6 +44,9 @@ impl Track {
             // so a track added mid-playback fades in instead of popping.
             gain_l: Smoothed::new(0.0, 0),
             gain_r: Smoothed::new(0.0, 0),
+            // Re-tuned to the engine's rate when the track is added.
+            eq: Eq::new(48_000.0),
+            comp: Compressor::new(48_000.0),
         })
     }
 
@@ -102,6 +111,41 @@ impl Track {
         (self.gain_l.value(), self.gain_r.value())
     }
 
+    pub fn eq(&self) -> &Eq {
+        &self.eq
+    }
+
+    pub fn compressor(&self) -> &Compressor {
+        &self.comp
+    }
+
+    /// True if any effect is processing (bypassed effects cost nothing).
+    pub fn fx_active(&self) -> bool {
+        self.eq.is_active() || self.comp.is_active()
+    }
+
+    pub(crate) fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.eq.set_sample_rate(sample_rate);
+        self.comp.set_sample_rate(sample_rate);
+    }
+
+    /// Swap in new audio (e.g. a pitch-corrected take), keeping position,
+    /// mix settings and effects. Returns the old buffers so the caller
+    /// decides where they're freed.
+    pub(crate) fn replace_audio(
+        &mut self,
+        left: Vec<f32>,
+        right: Vec<f32>,
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+        if left.len() != right.len() {
+            return Err(EngineError::ChannelLengthMismatch);
+        }
+        Ok((
+            core::mem::replace(&mut self.left, left),
+            core::mem::replace(&mut self.right, right),
+        ))
+    }
+
     pub(crate) fn set_ramp_len(&mut self, ramp_len: u32) {
         self.gain_l.set_ramp_len(ramp_len);
         self.gain_r.set_ramp_len(ramp_len);
@@ -131,30 +175,45 @@ impl Track {
         // Ramps advance in timeline order: silence before, audio, silence after.
         self.skip(lead as u32);
         if avail > 0 {
-            let src_l = &self.left[src..src + avail];
-            let src_r = &self.right[src..src + avail];
+            let silent = !self.gain_l.is_ramping()
+                && !self.gain_r.is_ramping()
+                && self.gain_l.value() == 0.0
+                && self.gain_r.value() == 0.0;
             let out_l = &mut out_l[lead..lead + avail];
             let out_r = &mut out_r[lead..lead + avail];
-
-            if !self.gain_l.is_ramping() && !self.gain_r.is_ramping() {
-                // Steady state: constant gains, auto-vectorizes (SIMD in wasm).
-                let gl = self.gain_l.value();
-                let gr = self.gain_r.value();
-                if gl != 0.0 {
-                    for (o, s) in out_l.iter_mut().zip(src_l) {
-                        *o += s * gl;
-                    }
-                }
-                if gr != 0.0 {
-                    for (o, s) in out_r.iter_mut().zip(src_r) {
-                        *o += s * gr;
-                    }
+            if silent {
+                // Muted (or solo'd away): skip effects too.
+                self.skip(avail as u32);
+            } else if self.fx_active() {
+                let mut done = 0;
+                while done < avail {
+                    let m = (avail - done).min(FX_CHUNK);
+                    let mut bl = [0.0f32; FX_CHUNK];
+                    let mut br = [0.0f32; FX_CHUNK];
+                    let (bl, br) = (&mut bl[..m], &mut br[..m]);
+                    bl.copy_from_slice(&self.left[src + done..src + done + m]);
+                    br.copy_from_slice(&self.right[src + done..src + done + m]);
+                    self.eq.process(bl, br);
+                    self.comp.process(bl, br);
+                    mix_add(
+                        &mut self.gain_l,
+                        &mut self.gain_r,
+                        bl,
+                        br,
+                        &mut out_l[done..done + m],
+                        &mut out_r[done..done + m],
+                    );
+                    done += m;
                 }
             } else {
-                for i in 0..avail {
-                    out_l[i] += src_l[i] * self.gain_l.next_value();
-                    out_r[i] += src_r[i] * self.gain_r.next_value();
-                }
+                mix_add(
+                    &mut self.gain_l,
+                    &mut self.gain_r,
+                    &self.left[src..src + avail],
+                    &self.right[src..src + avail],
+                    out_l,
+                    out_r,
+                );
             }
         }
         self.skip((n - lead - avail) as u32);
@@ -164,6 +223,38 @@ impl Track {
     pub(crate) fn skip(&mut self, frames: u32) {
         self.gain_l.advance(frames);
         self.gain_r.advance(frames);
+    }
+}
+
+/// Add `src * gain` into `out`, with per-sample gains only while ramping.
+#[inline]
+fn mix_add(
+    gain_l: &mut Smoothed,
+    gain_r: &mut Smoothed,
+    src_l: &[f32],
+    src_r: &[f32],
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) {
+    if !gain_l.is_ramping() && !gain_r.is_ramping() {
+        // Steady state: constant gains, auto-vectorizes (SIMD in wasm).
+        let gl = gain_l.value();
+        let gr = gain_r.value();
+        if gl != 0.0 {
+            for (o, s) in out_l.iter_mut().zip(src_l) {
+                *o += s * gl;
+            }
+        }
+        if gr != 0.0 {
+            for (o, s) in out_r.iter_mut().zip(src_r) {
+                *o += s * gr;
+            }
+        }
+    } else {
+        for i in 0..out_l.len() {
+            out_l[i] += src_l[i] * gain_l.next_value();
+            out_r[i] += src_r[i] * gain_r.next_value();
+        }
     }
 }
 

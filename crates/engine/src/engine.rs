@@ -1,4 +1,4 @@
-use crate::{EngineError, Mixer, Smoothed, Track, Transport};
+use crate::{CompressorParams, EngineError, EqBand, Mixer, Smoothed, Track, Transport};
 
 /// Default parameter smoothing time.
 pub const DEFAULT_SMOOTHING_MS: f32 = 5.0;
@@ -20,6 +20,9 @@ pub enum Command {
     SetPan { track: usize, value: f32 },
     SetMute { track: usize, muted: bool },
     SetSolo { track: usize, soloed: bool },
+    /// Band 0 = low shelf, 1–2 = bells, 3 = high shelf.
+    SetEqBand { track: usize, band: usize, params: EqBand },
+    SetCompressor { track: usize, params: CompressorParams },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +54,7 @@ impl Engine {
         let ramp = (sample_rate * smoothing_ms.max(0.0) / 1000.0).round() as u32;
         Self {
             sample_rate,
-            mixer: Mixer::new(ramp),
+            mixer: Mixer::with_sample_rate(ramp, sample_rate),
             transport: Transport::new(),
             master: Smoothed::new(0.0, ramp),
             pending_stop: None,
@@ -66,6 +69,19 @@ impl Engine {
     /// outside `process`.
     pub fn add_track(&mut self, track: Track) -> Result<usize, EngineError> {
         self.mixer.add_track(track)
+    }
+
+    /// Replace a track's audio (e.g. with a pitch-corrected version),
+    /// keeping its position, mix settings and effects. Returns the old
+    /// buffers. Not real-time safe: call it outside `process`, like
+    /// `add_track`.
+    pub fn replace_track_audio(
+        &mut self,
+        track: usize,
+        left: Vec<f32>,
+        right: Vec<f32>,
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+        self.mixer.replace_audio(track, left, right)
     }
 
     pub fn mixer(&self) -> &Mixer {
@@ -133,6 +149,10 @@ impl Engine {
             Command::SetPan { track, value } => self.mixer.set_pan(track, value)?,
             Command::SetMute { track, muted } => self.mixer.set_mute(track, muted)?,
             Command::SetSolo { track, soloed } => self.mixer.set_solo(track, soloed)?,
+            Command::SetEqBand { track, band, params } => {
+                self.mixer.set_eq_band(track, band, params)?
+            }
+            Command::SetCompressor { track, params } => self.mixer.set_compressor(track, params)?,
         }
         Ok(())
     }

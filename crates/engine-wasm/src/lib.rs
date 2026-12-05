@@ -16,7 +16,7 @@
 //!
 //! Frame positions are `f64` on the JS side (exact up to 2^53) to avoid BigInt.
 
-use daw_engine::{Command, Engine, Track};
+use daw_engine::{Command, CompressorParams, Engine, EqBand, PitchSettings, Scale, Track};
 use wasm_bindgen::prelude::*;
 
 /// Largest render block the wrapper accepts. AudioWorklet always uses 128,
@@ -108,6 +108,35 @@ impl WasmEngine {
         self.engine.apply(Command::SetSolo { track, soloed }).is_ok()
     }
 
+    // ---- effects (real-time safe; false = bad track/band or value) -------
+
+    /// Band 0 = low shelf, 1–2 = bells, 3 = high shelf. `q` is ignored by
+    /// the shelves. A band at 0 dB costs nothing.
+    pub fn set_eq_band(&mut self, track: usize, band: usize, freq: f32, gain_db: f32, q: f32) -> bool {
+        let params = EqBand { freq, gain_db, q };
+        self.engine.apply(Command::SetEqBand { track, band, params }).is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_compressor(
+        &mut self,
+        track: usize,
+        enabled: bool,
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        makeup_db: f32,
+    ) -> bool {
+        let params = CompressorParams { enabled, threshold_db, ratio, attack_ms, release_ms, makeup_db };
+        self.engine.apply(Command::SetCompressor { track, params }).is_ok()
+    }
+
+    /// Current compressor gain reduction in dB (≤ 0), for metering.
+    pub fn gain_reduction_db(&self, track: usize) -> f32 {
+        self.engine.mixer().track(track).map_or(0.0, |t| t.compressor().reduction_db())
+    }
+
     // ---- state ------------------------------------------------------------
 
     pub fn position(&self) -> f64 {
@@ -149,6 +178,19 @@ impl WasmEngine {
         self.add(track.with_start(to_frame(start) as usize))
     }
 
+    /// Replace a track's audio (e.g. a pitch-corrected take), keeping its
+    /// position, mix settings and effects. Allocates: call it outside the
+    /// render callback. Returns 0, `-1` for a bad index, or `-2` if the
+    /// channels differ in length.
+    pub fn replace_track(&mut self, track: usize, left: Vec<f32>, right: Option<Vec<f32>>) -> i32 {
+        let right = right.unwrap_or_else(|| left.clone());
+        match self.engine.replace_track_audio(track, left, right) {
+            Ok(_old) => 0, // old buffers are freed here, in the message handler
+            Err(daw_engine::EngineError::ChannelLengthMismatch) => -2,
+            Err(_) => -1,
+        }
+    }
+
     /// Add a mono sine track: `seconds` long at `freq` Hz, amplitude 0.25.
     /// Returns the track index, or -1 if the track limit is reached.
     pub fn add_test_tone(&mut self, freq: f32, seconds: f32) -> i32 {
@@ -183,6 +225,34 @@ pub fn resample(input: Vec<f32>, from_rate: u32, to_rate: u32) -> Vec<f32> {
 #[wasm_bindgen]
 pub fn peaks(left: &[f32], right: Option<Vec<f32>>, bucket_frames: usize) -> Vec<f32> {
     daw_engine::peaks(left, right.as_deref(), bucket_frames)
+}
+
+/// Offline pitch correction (YIN + PSOLA). Heavy: run it in a worker, never
+/// on the audio thread. `root` 0 = C … 11 = B; `scale` 0 = chromatic,
+/// 1 = major, 2 = minor; `amount` 0..1; `retune_ms` 0 = hard snap.
+/// Returns the corrected left channel followed by the right (if given).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pitch_correct(
+    left: &[f32],
+    right: Option<Vec<f32>>,
+    sample_rate: f32,
+    root: u8,
+    scale: u8,
+    amount: f32,
+    retune_ms: f32,
+) -> Vec<f32> {
+    let settings = PitchSettings {
+        scale_mask: daw_engine::scale_mask(root, Scale::from_index(scale)),
+        amount,
+        retune_ms,
+        ..Default::default()
+    };
+    let mut channels: Vec<&[f32]> = vec![left];
+    if let Some(r) = right.as_deref() {
+        channels.push(r);
+    }
+    daw_engine::correct_pitch(&channels, sample_rate, &settings).concat()
 }
 
 fn to_frame(f: f64) -> u64 {
@@ -292,6 +362,36 @@ mod tests {
             assert_eq!(e.add_track(vec![0.0; 4], None, 0.0), i);
         }
         assert_eq!(e.add_track(vec![0.0; 4], None, 0.0), -1);
+    }
+
+    #[test]
+    fn effects_and_replace_track() {
+        let mut e = WasmEngine::new(48_000.0);
+        e.add_test_tone(1000.0, 1.0);
+        assert!(e.set_eq_band(0, 2, 1000.0, -12.0, 1.0));
+        assert!(!e.set_eq_band(0, 9, 1000.0, 0.0, 1.0));
+        assert!(e.set_compressor(0, true, -20.0, 4.0, 5.0, 100.0, 0.0));
+        assert!(!e.set_compressor(3, true, -20.0, 4.0, 5.0, 100.0, 0.0));
+        e.play();
+        for _ in 0..300 {
+            e.process(128);
+        }
+        // 0.25 amplitude · -3 dB pan = -15 dBFS, then -12 dB EQ: under threshold.
+        let peak = e.output(128).0.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((20.0 * peak.log10() + 27.0).abs() < 0.3, "peak {peak}");
+        assert_eq!(e.gain_reduction_db(0), 0.0);
+
+        assert_eq!(e.replace_track(0, vec![0.0; 10], None), 0);
+        assert_eq!(e.duration_frames(), 10.0);
+        assert_eq!(e.replace_track(5, vec![0.0; 10], None), -1);
+        assert_eq!(e.replace_track(0, vec![0.0; 10], Some(vec![0.0; 3])), -2);
+    }
+
+    #[test]
+    fn pitch_correct_returns_both_channels() {
+        let x: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.0563).sin() * 0.3).collect();
+        assert_eq!(pitch_correct(&x, Some(x.clone()), 48_000.0, 0, 0, 1.0, 0.0).len(), 48_000);
+        assert_eq!(pitch_correct(&x, None, 48_000.0, 0, 1, 1.0, 0.0).len(), 24_000);
     }
 
     #[test]

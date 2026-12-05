@@ -1,4 +1,4 @@
-use crate::{EngineError, Track};
+use crate::{CompressorParams, EngineError, EqBand, Track};
 
 /// Maximum number of tracks. Track storage is preallocated to this capacity so
 /// adding tracks never reallocates the track list.
@@ -13,14 +13,21 @@ pub const MAX_VOLUME: f32 = 2.0;
 pub struct Mixer {
     tracks: Vec<Track>,
     ramp_len: u32,
+    sample_rate: f32,
 }
 
 impl Mixer {
     /// `ramp_len` is the parameter smoothing length in samples.
+    /// Effects assume 48 kHz; use [`Mixer::with_sample_rate`] otherwise.
     pub fn new(ramp_len: u32) -> Self {
+        Self::with_sample_rate(ramp_len, 48_000.0)
+    }
+
+    pub fn with_sample_rate(ramp_len: u32, sample_rate: f32) -> Self {
         Self {
             tracks: Vec::with_capacity(MAX_TRACKS),
             ramp_len,
+            sample_rate,
         }
     }
 
@@ -32,6 +39,7 @@ impl Mixer {
             return Err(EngineError::TooManyTracks);
         }
         track.set_ramp_len(self.ramp_len);
+        track.set_sample_rate(self.sample_rate);
         self.tracks.push(track);
         self.refresh_gains();
         Ok(self.tracks.len() - 1)
@@ -86,6 +94,35 @@ impl Mixer {
         self.track_mut(track)?.solo = soloed;
         self.refresh_gains();
         Ok(())
+    }
+
+    /// Set one EQ band (0 low shelf, 1–2 bells, 3 high shelf). Real-time safe.
+    pub fn set_eq_band(&mut self, track: usize, band: usize, p: EqBand) -> Result<(), EngineError> {
+        if self.track_mut(track)?.eq.set_band(band, p) {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidValue)
+        }
+    }
+
+    /// Set the compressor's parameters. Real-time safe.
+    pub fn set_compressor(&mut self, track: usize, p: CompressorParams) -> Result<(), EngineError> {
+        if self.track_mut(track)?.comp.set_params(p) {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidValue)
+        }
+    }
+
+    /// Replace a track's audio, keeping its settings. Returns the old
+    /// buffers. Not real-time safe (the caller frees the old buffers).
+    pub fn replace_audio(
+        &mut self,
+        track: usize,
+        left: Vec<f32>,
+        right: Vec<f32>,
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+        self.track_mut(track)?.replace_audio(left, right)
     }
 
     /// Mix all tracks, reading from frame `pos`, *adding* into the outputs.

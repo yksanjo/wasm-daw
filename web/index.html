@@ -9,7 +9,7 @@
     <header>
       <div>
         <h1>wasm-daw</h1>
-        <p class="sub">Step 4 + recording · timeline, seek, record vocals over your tracks</p>
+        <p class="sub">Record, mix and shape your tracks · EQ, compressor and pitch correction per track</p>
       </div>
       <span id="status" class="status">loading engine…</span>
     </header>
@@ -43,6 +43,14 @@
         <p>or <button id="choose">Choose files…</button></p>
         <input id="file-input" type="file" accept="audio/*" multiple hidden />
       </div>
+    </section>
+
+    <section id="inspector" class="panel inspector" hidden>
+      <div class="insp-head">
+        <h2>FX · <span id="insp-title"></span></h2>
+        <button id="insp-close" class="small" title="Close">✕</button>
+      </div>
+      <div id="insp-body" class="insp-body"></div>
     </section>
 
     <p class="hint">Click or drag on the timeline to seek · Space play/pause · Enter stop · R record</p>
