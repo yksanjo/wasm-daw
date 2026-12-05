@@ -1,0 +1,4 @@
+# Enable WebAssembly SIMD (128-bit) so the engine's mixing loops
+# auto-vectorize. Supported by all current browsers.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

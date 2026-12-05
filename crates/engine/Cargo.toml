@@ -1,0 +1,10 @@
+[package]
+name = "daw-engine"
+description = "Platform-independent real-time audio engine (no web/wasm dependencies)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Intentionally zero dependencies: this crate must stay reusable from a
+# native app or a nih-plug plugin.
+[dependencies]

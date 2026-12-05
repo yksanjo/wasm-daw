@@ -1,0 +1,7 @@
+/target
+/crates/engine-wasm/pkg
+/web/node_modules
+/web/dist
+/web/src/wasm
+.DS_Store
+/test-audio

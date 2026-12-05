@@ -1,0 +1,29 @@
+[package]
+name = "daw-collab"
+description = "Peer-to-peer session sharing for the DAW over iroh (gossip for edits, blobs for audio)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = ["net"]
+# Without `net`, only the pure session model and wire types (no iroh networking).
+net = ["dep:iroh", "dep:iroh-gossip", "dep:iroh-blobs", "dep:n0-future", "dep:tokio", "dep:bytes", "dep:anyhow"]
+
+[dependencies]
+iroh-base = { version = "1.6", features = ["key"] }
+iroh-tickets = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"], optional = true }
+iroh-gossip = { version = "0.103", optional = true }
+iroh-blobs = { version = "0.105", default-features = false, optional = true }
+n0-future = { version = "0.3", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+bytes = { version = "1", optional = true }
+anyhow = { version = "1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+iroh = "1.6"
+bytes = "1"
